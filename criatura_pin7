@@ -1,0 +1,332 @@
+// cada brazo con pin distinto
+
+#include <CapacitiveSensor.h>
+#include <Adafruit_NeoPixel.h>
+#include <avr/wdt.h>          // reinicio de Arduino
+
+CapacitiveSensor brazoIzq(4, 2);    //  envía,lee 
+CapacitiveSensor brazoDer(7, 3);    
+
+// LEDS
+const int PIN_TIRA = 6;
+const int NUM_LEDS = 300;           
+Adafruit_NeoPixel tira(NUM_LEDS, PIN_TIRA, NEO_GRB + NEO_KHZ800);
+
+// TACTO
+const float FACTOR_TOQUE = 8.0;     
+const long TOQUE_MINIMO[2] = {   1200,          3000 };   // umbral de toque de cada zona
+const long TOQUE_MAXIMO[2] = {   3000,          6000 };
+const float CONTAGIO[2]    = {   0.3,           0.0  };   // cuánto del otro brazo se "cuela" en cada zona y se descuenta
+const int LECTURAS_TOQUE = 5;           // lecturas seguidas para confirmar un toque         
+const unsigned long TIEMPO_ABRAZO = 600;  
+const unsigned long GRACIA_ABRAZO = 2000; 
+const unsigned long VENTANA_ABRAZO = 5000;   // ms máximos entre que tocan un brazo y el otro
+const unsigned long RECALIBRAR = 20000;                               
+
+// LUZ
+const byte COLOR_REPOSO[3]    = { 120, 180, 255 };   
+const byte COLOR_ENOJO[3]     = { 255,  40,  25 };   
+const byte CONSUELO_INICIO[3] = { 255, 220, 120 };  
+const byte CONSUELO_FINAL[3]  = { 255,  80,   0 }; 
+const float INTENSIDAD_REPOSO = 30;      
+const float INTENSIDAD_ENOJO = 60;       
+const float INICIO_CONSUELO = 0;         
+const float FINAL_CONSUELO = 100;        
+const float SUBIDA_CONSUELO = 6.0;
+const float FUSION_CONSUELO = 1.5;       
+const float TIEMPO_A_REPOSO = 1.5;       
+const float TIEMPO_A_ENOJO = 0.5;        
+const int TOPE_TIRA = 180;
+const float LATIDO_PERIODO = 6.0;    // segundos de cada respiración
+const float LATIDO_AMPLITUD = 0.12;  // cuánto sube y baja el brillo en reposo (sutil)
+const float INTENSIDAD_CALMA = 40;   
+const float TIEMPO_A_CALMA = 0.6;    
+const float ESPERA_CRECER = 2.0;     
+ 
+
+// SEGURIDAD 
+const unsigned long MAXIMO_ACTIVO = 40000;  // si pasa más de 40 s sin volver a tristeza, se reinicia todo
+const unsigned long REENVIO = 1000;         // cada 1 s se reenvían los volúmenes a Ableton (por si se perdió uno)
+
+// SONIDO
+const unsigned long DURACION_ENOJO = 600;  
+const int VOL_TRISTEZA_FONDO = 20;    
+                       
+const float SUBE[4] = {  3.0,    2.0,   2.0,  3.0 };   
+const float BAJA[4] = {  2.0,    2.5,   6.0,  3.0 };   
+const int CANT_ENOJO = 16; 
+const int VOL_JUNGLA_CONSUELO = 10;              
+const int NOTA_ENOJO = 60;
+const int NOTA_CONSUELO = NOTA_ENOJO + CANT_ENOJO;       
+const unsigned long ESPERA = 1000;    
+const unsigned long REINICIO = 60000;    
+
+// dejar en false / 0 
+const bool PRUEBA = true;          
+const int MAPEAR = 0;               
+const bool MAPEAR_CLIPS = false;    
+
+// sensor [0] = izquierdo, [1] = derecho
+float suave[2] = {0, 0}, base[2] = {0, 0}, ruido[2] = {2, 2};
+float diferencia[2] = {0, 0}, umbralToque[2] = {0, 0};
+float crudo[2] = {0, 0};                    // cuánto se aparta cada zona de su reposo, sin descontar nada
+bool tocado[2] = {false, false};
+int lecturasArriba[2] = {0, 0};
+unsigned long inicioToque[2] = {0, 0};
+bool hayToqueAntes = false;
+long hist[2][3] = {{0, 0, 0}, {0, 0, 0}};   // últimas 3 lecturas de cada brazo (para filtrar saltos)
+
+//estados
+bool enAbrazo = false;
+unsigned long inicioAbrazo = 0, finAbrazo = 0, enojoHasta = 0, inicioConsuelo = 0;
+int estadoAnterior = 0;
+
+//sonido
+int proxEnojo = 0, notaMapeo = 0;
+unsigned long ultimoEnojo = 0, ultimoToque = 0, ultimoMapeo = 0;
+float vol[4] = {127, 0, 0,  127};
+int enviado [4] = {-1, -1, -1, -1};
+
+//luz
+float luz[3] = {0, 0, 0};           
+int luzMostrada[3] = {-1, -1, -1};
+unsigned long ultimoCiclo = 0;
+float pesoLatido = 1;               // 1 = respiración completa (reposo), 0 = sin respiración
+unsigned long desdeReposo = 0, ultimoReenvio = 0;
+unsigned long inicioCalma = 0;      
+bool dosBrazosAntes = false;
+
+
+void enviarCC(byte cc, byte valor) {          
+  Serial.write(0xB0); Serial.write(cc); Serial.write(valor);
+}
+
+void enviarNota(byte nota) {                  
+  Serial.write(0x90); Serial.write(nota); Serial.write(100);
+  delay(5);
+  Serial.write(0x80); Serial.write(nota); Serial.write(0);
+}
+
+// 1: leer el sensor y decidir si hay toque
+void leerSensor(int i, long lectura, unsigned long ahora) {
+  if (lectura < 0) return;   // lectura fallida (el sensor se pasó del tiempo): se ignora
+
+  // Filtro de saltos: usa la del medio de las últimas 3 lecturas (un salto suelto se descarta)
+  hist[i][2] = hist[i][1]; hist[i][1] = hist[i][0]; hist[i][0] = lectura;
+  long a = hist[i][0], b = hist[i][1], c = hist[i][2];
+  long medio = max(min(a, b), min(max(a, b), c));
+
+  suave[i] = suave[i] * 0.6 + medio * 0.4;
+  int otro = 1 - i;
+  crudo[i] = suave[i] - base[i];
+  diferencia[i] = crudo[i] - CONTAGIO[i] * max(0.0, (double)crudo[otro]);   // para decidir el toque, descuenta el contagio del otro brazo
+  umbralToque[i] = constrain(ruido[i] * FACTOR_TOQUE, (float)TOQUE_MINIMO[i], (float)TOQUE_MAXIMO[i]);
+
+  if (!tocado[i]) {
+    if (diferencia[i] > umbralToque[i]) lecturasArriba[i]++; else lecturasArriba[i] = 0;
+    if (lecturasArriba[i] >= LECTURAS_TOQUE) {
+      tocado[i] = true; inicioToque[i] = ahora; lecturasArriba[i] = 0;
+    }
+  } else if (diferencia[i] < umbralToque[i] / 2) {
+    tocado[i] = false;                                 
+  } else if (ahora - inicioToque[i] > RECALIBRAR) {
+    base[i] = suave[i]; tocado[i] = false;             
+  }
+
+  // Aprender el reposo (con el valor real, sin descuentos), solo si nadie toca ninguna zona
+  if (!tocado[i] && !tocado[otro]) {
+    if (crudo[i] < umbralToque[i] * 0.3) {
+      base[i] = base[i] * 0.98 + suave[i] * 0.02;
+      ruido[i] = ruido[i] * 0.99 + abs(crudo[i]) * 0.01;
+    } else if (lecturasArriba[i] == 0) {
+      base[i] = base[i] * 0.995 + suave[i] * 0.005;
+    }
+    if (crudo[i] < 0) base[i] = base[i] * 0.9 + suave[i] * 0.1;
+  }
+}
+
+// Abrazo = los dos brazos tocados, y tocados CASI AL MISMO TIEMPO
+// (si un brazo quedó "tocado" hace rato por error, o lo toca otra persona, no cuenta)
+bool abrazoValido() {
+  if (!(tocado[0] && tocado[1])) return false;
+  unsigned long separacion = (inicioToque[0] > inicioToque[1]) ? inicioToque[0] - inicioToque[1]
+                                                               : inicioToque[1] - inicioToque[0];
+  return separacion < VENTANA_ABRAZO;
+}
+
+// Reinicio de seguridad: todo vuelve a tristeza y se recalibra el reposo
+void volverATristeza() {
+  for (int i = 0; i < 2; i++) {
+    tocado[i] = false; lecturasArriba[i] = 0; base[i] = suave[i];
+  }
+  enAbrazo = false; enojoHasta = 0; hayToqueAntes = false; dosBrazosAntes = false;
+}
+
+// 2: decidir el estado. 0 = reposo, 1 = enojo, 2 = consuelo
+int decidirEstado(unsigned long ahora, bool toqueNuevo) {
+  bool algunBrazo = tocado[0] || tocado[1];
+  bool dosBrazos  = abrazoValido();
+  if (!dosBrazos) inicioAbrazo = ahora;
+  if (dosBrazos && ahora - inicioAbrazo > TIEMPO_ABRAZO) { enAbrazo = true; enojoHasta = 0; }
+  if (enAbrazo) {
+    if (algunBrazo) finAbrazo = ahora;                           
+    else if (ahora - finAbrazo > GRACIA_ABRAZO) enAbrazo = false; 
+  }
+
+  if (enAbrazo) return 2;
+  if (toqueNuevo) enojoHasta = ahora + DURACION_ENOJO;   
+  if (algunBrazo || ahora < enojoHasta) return 1;
+  return 0;
+}
+
+// 3: luz según la fase. 0 reposo, 1 enojo, 2 consuelo, 3 momento intermedio
+void actualizarLuz(int fase, unsigned long ahora, float dt) {
+  
+  // Respiración del reposo: sube y baja suave. Entra y sale de a poco (sin saltos)
+  float metaLatido = (fase == 0) ? 1.0 : 0.0;
+  pesoLatido += (metaLatido - pesoLatido) * dt / (1.0 + dt);
+  float onda = sin(ahora * 2.0 * PI / (LATIDO_PERIODO * 1000.0));
+  float factor = 1.0 + LATIDO_AMPLITUD * onda * pesoLatido;
+
+  int c[3];
+  bool cambio = false;
+  for (int j = 0; j < 3; j++) {
+    float objetivo, tiempo;
+    if (fase == 0) {                 
+      objetivo = COLOR_REPOSO[j] * INTENSIDAD_REPOSO / 100.0;
+      tiempo = TIEMPO_A_REPOSO;
+    } else if (fase == 1) {          
+      objetivo = COLOR_ENOJO[j] * INTENSIDAD_ENOJO / 100.0;
+      tiempo = TIEMPO_A_ENOJO;
+    } else if (fase == 3) {          
+      objetivo = CONSUELO_INICIO[j] * INTENSIDAD_CALMA / 100.0;
+      tiempo = TIEMPO_A_CALMA;
+    } else {                         
+      float t = min(1.0, (ahora - inicioCalma - ESPERA_CRECER * 1000.0) / (SUBIDA_CONSUELO * 1000.0));
+      if (t < 0) t = 0;
+      float intensidad = INTENSIDAD_CALMA + (FINAL_CONSUELO - INTENSIDAD_CALMA) * t;
+      float tono = CONSUELO_INICIO[j] + (CONSUELO_FINAL[j] - CONSUELO_INICIO[j]) * t;
+      objetivo = tono * intensidad / 100.0;
+      tiempo = FUSION_CONSUELO;
+    }
+    luz[j] += (objetivo - luz[j]) * dt / (tiempo / 3.0 + dt);
+    c[j] = constrain((int)(luz[j] * factor * TOPE_TIRA / 255.0 + 0.5), 0, 255);
+    if (c[j] != luzMostrada[j]) cambio = true;
+  }
+  if (cambio) {
+    tira.fill(tira.Color(c[0], c[1], c[2]));
+    tira.show();
+    for (int j = 0; j < 3; j++) luzMostrada[j] = c[j];
+  }
+}
+
+// 4: volúmenes progresivos
+void actualizarVolumenes(int estado, float dt, bool reenviar) {
+  for (int i = 0; i < 4; i++) {
+    float obj;
+    if (i == 3) obj = (estado == 2) ? VOL_JUNGLA_CONSUELO : 127;   
+    else if (i == estado) obj = 127;                              
+    else if (i == 0) obj = VOL_TRISTEZA_FONDO;                       
+    else obj = 0;                                                  
+    float tiempo = (obj > vol[i]) ? SUBE[i] : BAJA[i];
+    vol[i] += (obj - vol[i]) * dt / (tiempo / 3.0 + dt);
+    int v = (int)(vol[i] + 0.5);
+    if (v != enviado[i] || reenviar) { enviarCC(i + 1, v); enviado[i] = v; }
+  }
+}
+
+ //setup
+void setup() {
+  Serial.begin(115200);
+  brazoIzq.set_CS_Timeout_Millis(500);   // si el sensor no responde, no espera más de 0,1 s
+  brazoDer.set_CS_Timeout_Millis(500);
+  tira.begin();
+  tira.clear();
+  tira.show();
+
+  bool primeroIzq = true, primeroDer = true;
+  for (int n = 0; n < 40; n++) {
+    long a = brazoIzq.capacitiveSensor(30);
+    long b = brazoDer.capacitiveSensor(30);
+    if (a >= 0) { suave[0] = primeroIzq ? a : suave[0] * 0.8 + a * 0.2; primeroIzq = false; }
+    if (b >= 0) { suave[1] = primeroDer ? b : suave[1] * 0.8 + b * 0.2; primeroDer = false; }
+    delay(50);
+  }
+  base[0] = suave[0];
+  base[1] = suave[1];
+  for (int k = 0; k < 3; k++) { hist[0][k] = suave[0]; hist[1][k] = suave[1]; }
+  ultimoCiclo = millis();
+  desdeReposo = millis();
+  wdt_enable(WDTO_8S);       // si el programa se cuelga más de 8 s, el Arduino se reinicia solo
+}
+
+
+void loop() {
+  wdt_reset();               
+  if (MAPEAR > 0) { enviarCC(MAPEAR, 64); delay(200); return; }
+
+  unsigned long ahora = millis();
+  float dt = (ahora - ultimoCiclo) / 1000.0;     
+  ultimoCiclo = ahora;
+
+  leerSensor(0, brazoIzq.capacitiveSensor(30), ahora);
+  leerSensor(1, brazoDer.capacitiveSensor(30), ahora);
+  bool hayToque = tocado[0] || tocado[1];
+  bool toqueNuevo = hayToque && !hayToqueAntes;   
+  hayToqueAntes = hayToque;
+  int estado = decidirEstado(ahora, toqueNuevo);
+
+  // Seguridad: si lleva demasiado tiempo fuera de la tristeza, algo se trabó
+  if (estado == 0) desdeReposo = ahora;
+  if (ahora - desdeReposo > MAXIMO_ACTIVO) {
+    volverATristeza();
+    estado = 0;
+    desdeReposo = ahora;
+  }
+  bool empiezaAbrazo = (estado == 2 && estadoAnterior != 2);
+  estadoAnterior = estado;
+  if (empiezaAbrazo) inicioConsuelo = ahora;
+
+ 
+bool dosBrazos = abrazoValido();
+if (dosBrazos && !dosBrazosAntes && !enAbrazo) inicioCalma = ahora;  
+dosBrazosAntes = dosBrazos;
+int fase = estado;
+if (estado != 2 && dosBrazos) fase = 3;                                 
+if (estado == 2 && ahora - inicioCalma < ESPERA_CRECER * 1000) fase = 3;  
+actualizarLuz(fase, ahora, dt);
+
+  if (PRUEBA) {                    
+    Serial.print(diferencia[0]); Serial.print(" ");
+    Serial.print(diferencia[1]); Serial.print(" ");
+    Serial.print(umbralToque[0]); Serial.print(" ");
+    Serial.println(umbralToque[1]);
+    delay(20);
+    return;
+  }
+
+  if (MAPEAR_CLIPS) {              
+    if (toqueNuevo && ahora - ultimoMapeo > ESPERA && notaMapeo <= CANT_ENOJO) {
+      enviarNota(NOTA_ENOJO + notaMapeo);
+      notaMapeo++;
+      ultimoMapeo = ahora;
+    }
+    return;
+  }
+
+  if (hayToque) ultimoToque = ahora;
+  if (estado == 0 && ahora - ultimoToque > REINICIO) proxEnojo = 0;
+
+  
+  if (toqueNuevo && !enAbrazo && ahora - ultimoEnojo > ESPERA) {
+    enviarNota(NOTA_ENOJO + proxEnojo);
+    proxEnojo = (proxEnojo + 1) % CANT_ENOJO;    
+    ultimoEnojo = ahora;
+  }
+ 
+  if (empiezaAbrazo) enviarNota(NOTA_CONSUELO);
+
+  bool reenviar = (ahora - ultimoReenvio > REENVIO);
+  if (reenviar) ultimoReenvio = ahora;
+  actualizarVolumenes(estado, dt, reenviar);
+}
